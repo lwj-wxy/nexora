@@ -33,7 +33,7 @@ func (s *Server) handleV1Models(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
 }
-func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, responseFormat string, n int, isEdit bool, inputs [][]byte) {
+func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, responseFormat, outputFormat string, n int, isEdit bool, inputs [][]byte) {
 	action := "文生图"
 	endpoint := "/v1/images/generations"
 	if isEdit {
@@ -70,6 +70,9 @@ func (s *Server) imageResult(w http.ResponseWriter, r *http.Request, id *Identit
 	}
 	imageUsages := make([]map[string]any, 0, n)
 	data, saveErr := collectSavedImageResults(items, n, func(result upstreamImageResult) (map[string]any, error) {
+		if outputFormat == "gif" && http.DetectContentType(result.Bytes) != "image/gif" {
+			return nil, errors.New("upstream did not return a GIF")
+		}
 		rel, url, err := s.saveImage(r, result.Bytes)
 		if err != nil {
 			return nil, err
@@ -218,10 +221,10 @@ func (s *Server) handleV1ImagesGenerations(w http.ResponseWriter, r *http.Reques
 		b.Model = "gpt-image-2"
 	}
 	if b.Stream {
-		s.imageResultStream(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.N, false, nil)
+		s.imageResultStream(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.ResponseFormat, b.N, false, nil)
 		return
 	}
-	s.imageResult(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.ResponseFormat, b.N, false, nil)
+	s.imageResult(w, r, id, b.Prompt, b.Model, b.Size, b.Resolution, b.ResponseFormat, "", b.N, false, nil)
 }
 func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
@@ -241,7 +244,11 @@ func (s *Server) handleV1ImagesEdits(w http.ResponseWriter, r *http.Request) {
 		}
 		parsed.Prompt += "\n\nThe first reference image contains markup overlaid on the source. Use the markup only to guide the edit; do not reproduce annotation marks in the final image."
 	}
-	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
+	if parsed.Stream && parsed.ResponseFormat == "b64_json" {
+		s.imageResultStream(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.ResponseFormat, parsed.N, true, parsed.Inputs)
+		return
+	}
+	s.imageResult(w, r, id, parsed.Prompt, parsed.Model, parsed.Size, parsed.Resolution, parsed.ResponseFormat, parsed.OutputFormat, parsed.N, true, parsed.Inputs)
 }
 func (s *Server) handleV1ChatCompletions(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.requireIdentity(w, r)
@@ -792,21 +799,36 @@ func (s *Server) streamAnthropicEvents(w http.ResponseWriter, r *http.Request, i
 	sseEvent(w, "message_stop", map[string]any{"type": "message_stop", "created": time.Now().Unix()})
 }
 
-func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution string, n int, isEdit bool, inputs [][]byte) {
+func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *Identity, prompt, model, size, resolution, responseFormat string, n int, isEdit bool, inputs [][]byte) {
+	endpoint, action := "/v1/images/generations", "文生图"
+	completionType := ""
+	if responseFormat == "b64_json" {
+		completionType = "image_generation.completed"
+	}
+	if isEdit {
+		endpoint, action = "/v1/images/edits", "图生图"
+		if completionType != "" {
+			completionType = "image_edit.completed"
+		}
+	}
 	if n < 1 {
 		n = 1
 	}
 	if n > 4 {
+		if completionType != "" {
+			writeErr(w, http.StatusBadRequest, "streaming supports at most 4 images")
+			return
+		}
 		n = 4
 	}
-	callID := s.logCallStart(id, "/v1/images/generations", model, "文生图", prompt)
+	callID := s.logCallStart(id, endpoint, model, action, prompt)
 	if err := s.checkContent(prompt); err != nil {
-		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", err, nil)
+		s.logCallFailure(callID, endpoint, model, action, err, nil)
 		writeErr(w, 400, err.Error())
 		return
 	}
 	if !s.consumeImage(id, n) {
-		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", errors.New("画图额度不足"), nil)
+		s.logCallFailure(callID, endpoint, model, action, errors.New("画图额度不足"), nil)
 		writeErr(w, 402, "画图额度不足")
 		return
 	}
@@ -814,8 +836,10 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 	defer cancel()
 	refs := inputs
 	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
 	created := time.Now().Unix()
-	succeeded, firstErr := streamImageSlots(w, ctx, model, created, n, func() ([]upstreamImageResult, error) {
+	succeeded, firstErr := streamImageSlots(w, ctx, model, created, n, completionType, func() ([]upstreamImageResult, error) {
 		return s.generateImageWithPool(ctx, prompt, model, size, resolution, refs)
 	}, func(result upstreamImageResult) (map[string]any, error) {
 		rel, url, err := s.saveImage(r, result.Bytes)
@@ -831,7 +855,7 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 	s.refundImage(id, n-succeeded)
 	logFields := map[string]any{"n": n, "image_count": succeeded}
 	if succeeded == 0 {
-		s.logCallFailure(callID, "/v1/images/generations", model, "文生图", firstErr, logFields)
+		s.logCallFailure(callID, endpoint, model, action, firstErr, logFields)
 	} else {
 		if succeeded < n {
 			logFields["status"] = "partial_success"
@@ -840,14 +864,23 @@ func (s *Server) imageResultStream(w http.ResponseWriter, r *http.Request, id *I
 				logFields["error"] = firstErr.Error()
 			}
 		}
-		s.logCallSuccess(callID, "/v1/images/generations", model, "文生图", logFields)
+		s.logCallSuccess(callID, endpoint, model, action, logFields)
 	}
-	sseDone(w)
+	if completionType == "" {
+		sseDone(w)
+	}
 }
 
-func streamImageSlots(w http.ResponseWriter, ctx context.Context, model string, created int64, n int, generate func() ([]upstreamImageResult, error), save func(upstreamImageResult) (map[string]any, error), usageFor ...func(upstreamImageResult) map[string]any) (int, error) {
+func streamImageSlots(w http.ResponseWriter, ctx context.Context, model string, created int64, n int, completionType string, generate func() ([]upstreamImageResult, error), save func(upstreamImageResult) (map[string]any, error), usageFor ...func(upstreamImageResult) map[string]any) (int, error) {
 	succeeded := 0
 	var firstErr error
+	writeFailure := func(index int, err error) {
+		if completionType != "" {
+			sse(w, map[string]any{"type": "error", "error": map[string]any{"code": "image_generation_failed", "message": "Image generation did not complete"}})
+			return
+		}
+		sse(w, map[string]any{"object": "image.generation.message", "created": created, "model": model, "index": index, "total": n, "message": err.Error()})
+	}
 	for i := 0; i < n; i++ {
 		if err := ctx.Err(); err != nil {
 			if firstErr == nil {
@@ -863,8 +896,8 @@ func streamImageSlots(w http.ResponseWriter, ctx context.Context, model string, 
 			if firstErr == nil {
 				firstErr = err
 			}
-			sse(w, map[string]any{"object": "image.generation.message", "created": created, "model": model, "index": i, "total": n, "message": err.Error()})
-			if ctx.Err() != nil {
+			writeFailure(i, err)
+			if completionType != "" || ctx.Err() != nil {
 				break
 			}
 			continue
@@ -874,11 +907,14 @@ func streamImageSlots(w http.ResponseWriter, ctx context.Context, model string, 
 			if firstErr == nil {
 				firstErr = err
 			}
-			sse(w, map[string]any{"object": "image.generation.message", "created": created, "model": model, "index": i, "total": n, "message": err.Error()})
+			writeFailure(i, err)
 			break
 		}
 		succeeded++
 		event := map[string]any{"object": "image.generation.result", "created": created, "model": model, "index": i, "total": n, "data": []map[string]any{item}}
+		if completionType != "" {
+			event = map[string]any{"type": completionType, "index": i, "b64_json": item["b64_json"]}
+		}
 		if len(usageFor) > 0 {
 			if usage := usageFor[0](items[0]); usage != nil {
 				if boolAny(usage["estimated"], false) {

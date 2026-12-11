@@ -17,7 +17,8 @@ func TestParseJSONImageEditRequest(t *testing.T) {
 	second := base64.StdEncoding.EncodeToString([]byte("second image"))
 	firstURL := "data:image/png;base64," + first
 	body, _ := json.Marshal(map[string]any{
-		"prompt": "edit both", "n": 2, "model": "gpt-image-2.5",
+		"prompt": "edit both", "n": 2, "model": "gpt-image-2.6-sunburst",
+		"output_format": "gif", "frame_count": 4,
 		"images": []any{firstURL, map[string]any{"b64_json": second, "mime_type": "image/png"}},
 	})
 	request := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body))
@@ -26,7 +27,7 @@ func TestParseJSONImageEditRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Prompt != "edit both" || parsed.N != 2 || parsed.Model != "gpt-image-2.5" || len(parsed.Inputs) != 2 || string(parsed.Inputs[0]) != "first image" || string(parsed.Inputs[1]) != "second image" {
+	if !strings.HasPrefix(parsed.Prompt, "edit both") || !strings.Contains(parsed.Prompt, "exactly 4 frames") || !strings.Contains(parsed.Prompt, "animated GIF") || parsed.N != 2 || parsed.Model != "gpt-image-2.6-sunburst" || len(parsed.Inputs) != 2 || string(parsed.Inputs[0]) != "first image" || string(parsed.Inputs[1]) != "second image" {
 		t.Fatalf("parsed JSON image edit: %+v", parsed)
 	}
 }
@@ -65,6 +66,8 @@ func TestParseMultipartImageEditRequest(t *testing.T) {
 	writer := multipart.NewWriter(&body)
 	_ = writer.WriteField("prompt", "edit")
 	_ = writer.WriteField("n", "2")
+	_ = writer.WriteField("output_format", "gif")
+	_ = writer.WriteField("frame_count", "4")
 	file, err := writer.CreateFormFile("image[]", "input.png")
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +82,7 @@ func TestParseMultipartImageEditRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Prompt != "edit" || parsed.N != 2 || len(parsed.Inputs) != 1 || string(parsed.Inputs[0]) != "image data" {
+	if !strings.HasPrefix(parsed.Prompt, "edit") || !strings.Contains(parsed.Prompt, "exactly 4 frames") || !strings.Contains(parsed.Prompt, "animated GIF") || parsed.N != 2 || len(parsed.Inputs) != 1 || string(parsed.Inputs[0]) != "image data" {
 		t.Fatalf("parsed multipart image edit: %+v", parsed)
 	}
 }

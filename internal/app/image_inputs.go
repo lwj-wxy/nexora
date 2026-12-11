@@ -33,11 +33,47 @@ type imageEditRequest struct {
 	Size           string
 	Resolution     string
 	ResponseFormat string
+	OutputFormat   string
+	Stream         bool
 	Inputs         [][]byte
 	Markup         []byte
 }
 
 var imageFetchSlots = make(chan struct{}, 8)
+
+// The Web conversation protocol takes image output preferences in the user prompt.
+func (r *imageEditRequest) applyOutputOptions(format, frameCount string) error {
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format == "jpg" {
+		format = "jpeg"
+	}
+	frameCount = strings.TrimSpace(frameCount)
+	if frameCount != "" && format != "gif" {
+		return errors.New("frame_count requires output_format=gif")
+	}
+	switch format {
+	case "":
+		return nil
+	case "png", "webp", "jpeg":
+		r.Prompt += "\n\nDeliver the edited image as a " + strings.ToUpper(format) + " file."
+	case "gif":
+		if r.Stream {
+			return errors.New("GIF output does not support streaming")
+		}
+		r.Prompt += "\n\nDeliver one looping animated GIF file with multiple distinct frames. Do not return a still image, a storyboard, or a video."
+		if frameCount != "" {
+			frames, err := strconv.Atoi(frameCount)
+			if err != nil || frames < 2 || frames > 16 {
+				return errors.New("frame_count must be an integer from 2 to 16")
+			}
+			r.Prompt += fmt.Sprintf(" Use exactly %d frames in the animation.", frames)
+		}
+	default:
+		return errors.New("output_format must be png, jpeg, webp, or gif")
+	}
+	r.OutputFormat = format
+	return nil
+}
 
 func parseImageEditRequest(r *http.Request) (imageEditRequest, error) {
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
@@ -82,6 +118,10 @@ func parseJSONImageEditBody(ctx context.Context, body map[string]any) (imageEdit
 		Size:           strings.TrimSpace(strAny(body["size"], "")),
 		Resolution:     strings.TrimSpace(strAny(body["resolution"], "")),
 		ResponseFormat: strings.TrimSpace(strAny(body["response_format"], "")),
+		Stream:         boolAny(body["stream"], false),
+	}
+	if err := request.applyOutputOptions(strAny(body["output_format"], ""), strAny(body["frame_count"], "")); err != nil {
+		return imageEditRequest{}, err
 	}
 	if _, hasMask := body["mask"]; hasMask {
 		if _, hasMarkup := body["markup"]; hasMarkup {
@@ -140,6 +180,7 @@ func parseMultipartImageEditRequest(r *http.Request) (imageEditRequest, error) {
 	if err != nil {
 		return imageEditRequest{}, err
 	}
+	stream, _ := strconv.ParseBool(strings.TrimSpace(r.FormValue("stream")))
 	request := imageEditRequest{
 		Prompt:         prompt,
 		Model:          firstNonEmpty(strings.TrimSpace(r.FormValue("model")), "gpt-image-2"),
@@ -147,6 +188,10 @@ func parseMultipartImageEditRequest(r *http.Request) (imageEditRequest, error) {
 		Size:           strings.TrimSpace(r.FormValue("size")),
 		Resolution:     strings.TrimSpace(r.FormValue("resolution")),
 		ResponseFormat: strings.TrimSpace(r.FormValue("response_format")),
+		Stream:         stream,
+	}
+	if err := request.applyOutputOptions(r.FormValue("output_format"), r.FormValue("frame_count")); err != nil {
+		return imageEditRequest{}, err
 	}
 	if r.MultipartForm == nil {
 		return imageEditRequest{}, errors.New("image file is required")

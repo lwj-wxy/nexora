@@ -121,7 +121,9 @@ func NewServer(root string) (*Server, error) {
 	s.mux = http.NewServeMux()
 	s.routes()
 	s.maybeStartRegister()
-	s.startLimitedAccountWatcher()
+	if os.Getenv("CHATGPT2API_DISABLE_QUOTA_WATCHER") != "1" {
+		s.startLimitedAccountWatcher()
+	}
 	return s, nil
 }
 
